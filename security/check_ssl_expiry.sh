@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to check when the SSL certificates of websites expire
-# status: not tested
+# status: tested
 # published by: Deepak Raj
 # published on: 2026-12-27
 #

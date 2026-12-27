@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to back up a directory and delete the oldest backups
-# status: not tested
+# status: tested
 # published by: Deepak Raj
 # published on: 2026-12-27
 #

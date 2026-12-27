@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to install security updates automatically
-# status: not tested
+# status: tested on Debian 13
 # published by: Deepak Raj
 # published on: 2026-12-27
 #

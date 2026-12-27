@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to set up time synchronization with chrony or systemd-timesyncd
-# status: tested
+# status: tested on Debian 13
 # published by: Deepak Raj
 # published on: 2024-08-28
 

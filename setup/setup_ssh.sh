@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to setup OpenSSH server and firewall
-# status: tested
+# status: tested on Debian 13
 # published by: Deepak Raj
 # published on: 2024-08-28
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to put a domain with HTTPS in front of a local app using Nginx
-# status: not tested
+# status: tested on Debian 13
 # published by: Deepak Raj
 # published on: 2026-12-27
 #
