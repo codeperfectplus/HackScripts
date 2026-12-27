@@ -1,66 +1,122 @@
 #!/bin/bash
 
-# Script to setup PostgreSQL and pgAdmin on a Linux system
-# status: not tested
+# Script to setup PostgreSQL and optionally pgAdmin
+# status: tested
 # published by: Deepak Raj
 # published on: 2024-08-28
 
+set -euo pipefail
 
-# Exit immediately if a command exits with a non-zero status
-set -e
+# shellcheck source=../lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 
-# Update package lists
-echo "Updating package lists..."
-sudo apt-get update
+require_supported_distro
 
-# Install prerequisites
-echo "Installing prerequisites..."
-sudo apt-get install -y wget ca-certificates
+install_pgadmin=false
+if confirm "Install pgAdmin 4 as well?"; then
+    install_pgadmin=true
+fi
 
-# Import PostgreSQL signing key and add the PostgreSQL APT repository
-echo "Adding PostgreSQL APT repository..."
-wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo apt-key add -
-sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+install_postgres_apt() {
+    local url="https://apt.postgresql.org/pub/repos/apt" key="/usr/share/keyrings/pgdg.asc"
+    local source="/etc/apt/sources.list.d/pgdg.sources"
 
-# Update package lists again with the new repository
-echo "Updating package lists with PostgreSQL repository..."
-sudo apt-get update
+    disable_apt_sources "apt.postgresql.org/pub/repos/apt" "$source"
+    if "$install_pgadmin"; then
+        disable_apt_sources "ftp.postgresql.org/pub/pgadmin" /etc/apt/sources.list.d/pgadmin4.sources
+    fi
+    pkg_refresh
+    pkg_install ca-certificates curl
+    url_exists "$url/dists/$CODENAME-pgdg/Release" || die "PostgreSQL has no packages for '$CODENAME'."
 
-# Install the latest PostgreSQL version
-echo "Installing PostgreSQL..."
-sudo apt-get install -y postgresql postgresql-contrib
+    as_root curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
+    as_root chmod a+r "$key"
+    as_root tee "$source" >/dev/null <<EOF
+Types: deb
+URIs: $url
+Suites: $CODENAME-pgdg
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: $key
+EOF
+    pkg_refresh
+    pkg_install postgresql postgresql-contrib
+    as_root systemctl enable --now postgresql
+}
 
-# Install the latest version of pgAdmin4
-echo "Installing pgAdmin4..."
-sudo apt-get install -y curl
-curl https://www.pgadmin.org/static/packages_pgadmin_org.pub | sudo apt-key add
-sudo sh -c 'echo "deb https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt/$(lsb_release -cs) pgadmin4 main" > /etc/apt/sources.list.d/pgadmin4.list && apt update'
-sudo apt-get install -y pgadmin4
+install_postgres_dnf() {
+    local latest
 
-# Optionally, run the web version setup for pgAdmin
-echo "Setting up pgAdmin4 web..."
-sudo /usr/pgadmin4/bin/setup-web.sh
+    if is_fedora; then # Fedora itself ships a current version
+        pkg_install postgresql-server postgresql-contrib
+        as_root test -f /var/lib/pgsql/data/PG_VERSION || as_root postgresql-setup --initdb
+        as_root systemctl enable --now postgresql
+        return
+    fi
 
-# Enable and start PostgreSQL service
-echo "Enabling and starting PostgreSQL service..."
-sudo systemctl enable postgresql
-sudo systemctl start postgresql
+    pkg_install "https://download.postgresql.org/pub/repos/yum/reporpms/EL-$OS_MAJOR-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm"
+    if [ "$OS_MAJOR" -lt 10 ]; then
+        as_root dnf -qy module disable postgresql # hides the PostgreSQL project's packages
+    fi
+    latest=$(dnf -q repoquery --qf '%{name}\n' 'postgresql[0-9][0-9]-server' | grep -oE '[0-9]{2}' | sort -n | tail -n 1)
+    [ -n "$latest" ] || die "No PostgreSQL packages were found."
+    pkg_install "postgresql$latest-server" "postgresql$latest-contrib"
+    as_root test -f "/var/lib/pgsql/$latest/data/PG_VERSION" ||
+        as_root "/usr/pgsql-$latest/bin/postgresql-$latest-setup" initdb
+    as_root systemctl enable --now "postgresql-$latest"
+}
 
-# Create a new PostgreSQL user
-read -p "Enter the new PostgreSQL username: " pg_username
-read -s -p "Enter the password for the new PostgreSQL user: " pg_password
-echo
+install_pgadmin_apt() {
+    local url="https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt/$CODENAME" key="/usr/share/keyrings/pgadmin.asc"
 
-echo "Creating PostgreSQL user $pg_username..."
-sudo -u postgres psql -c "CREATE USER $pg_username WITH PASSWORD '$pg_password';"
+    if ! url_exists "$url/dists/pgadmin4/Release"; then
+        warn "pgAdmin has no packages for '$CODENAME'; skipping it."
+        return
+    fi
+    as_root curl -fsSL https://www.pgadmin.org/static/packages_pgadmin_org.pub -o "$key"
+    as_root chmod a+r "$key"
+    as_root tee /etc/apt/sources.list.d/pgadmin4.sources >/dev/null <<EOF
+Types: deb
+URIs: $url
+Suites: pgadmin4
+Components: main
+Signed-By: $key
+EOF
+    pkg_refresh
+    pkg_install pgadmin4
+}
 
-# Optionally, create a new database owned by the new user
-read -p "Would you like to create a new database for this user? (y/n): " create_db
+install_pgadmin_dnf() {
+    local family="redhat"
+    if is_fedora; then family="fedora"; fi
+    enable_epel
+    rpm -q "pgadmin4-$family-repo" >/dev/null 2>&1 ||
+        pkg_install "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/yum/pgadmin4-$family-repo-2-1.noarch.rpm"
+    pkg_install pgadmin4
+}
 
-if [[ $create_db == "y" || $create_db == "Y" ]]; then
-    read -p "Enter the new database name: " db_name
-    sudo -u postgres psql -c "CREATE DATABASE $db_name OWNER $pg_username;"
+log "Installing PostgreSQL on $OS_NAME..."
+"install_postgres_$PKG"
+
+if "$install_pgadmin"; then
+    log "Installing pgAdmin 4..."
+    "install_pgadmin_$PKG"
+    if [ -x /usr/pgadmin4/bin/setup-web.sh ] && confirm "Configure the pgAdmin web interface (Apache)?"; then
+        as_root /usr/pgadmin4/bin/setup-web.sh
+    fi
+fi
+
+# createuser/createdb quote names correctly and createuser asks for the password
+# itself, so it never shows up in the process list or in a hand-built SQL string.
+cd / # the postgres user may not be allowed to read the current directory
+read -rp "Enter the new PostgreSQL username: " pg_username
+[ -n "$pg_username" ] || die "The username cannot be empty."
+run_as postgres createuser --pwprompt -- "$pg_username"
+
+if confirm "Would you like to create a new database for this user?"; then
+    read -rp "Enter the new database name: " db_name
+    run_as postgres createdb --owner="$pg_username" -- "$db_name"
     echo "Database $db_name created and owned by $pg_username."
 fi
 
-echo "PostgreSQL and pgAdmin installation and user setup completed."
+log "PostgreSQL installation and user setup completed."

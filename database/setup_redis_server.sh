@@ -1,65 +1,74 @@
 #!/bin/bash
 
-# Script to setup Redis server on a Linux system
+# Script to setup Redis server (Valkey, its compatible fork, on Fedora)
 # status: tested
 # published by: Deepak Raj
 # published on: 2024-08-28
 
-# Exit immediately if a command exits with a non-zero status
-set -e
+set -euo pipefail
 
-# Update package lists
-echo "Updating package lists..."
-sudo apt-get update
+# shellcheck source=../lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 
-# Install prerequisites
-echo "Installing prerequisites..."
-sudo apt-get install -y wget gnupg
+require_supported_distro
 
-# Add PostgreSQL APT repository
-echo "Adding PostgreSQL APT repository..."
-wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /usr/share/keyrings/pgdg-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/pgdg-archive-keyring.gpg] http://apt.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+REPO_URL="https://packages.redis.io"
+PACKAGE="redis"
+SERVICE="redis"
+CLI="redis-cli"
 
-# Update package lists again with the new repository
-echo "Updating package lists with PostgreSQL repository..."
-sudo apt-get update
+if is_apt; then
+    SERVICE="redis-server"
+    KEYRING="/usr/share/keyrings/redis-archive-keyring.gpg"
 
-# Install PostgreSQL
-echo "Installing PostgreSQL..."
-sudo apt-get install -y postgresql postgresql-contrib
+    # The key at packages.redis.io/gpg was compromised and replaced in December
+    # 2026, so drop any repository entry that may still rely on it.
+    disable_apt_sources "packages.redis.io"
+    pkg_refresh
+    pkg_install ca-certificates curl gpg
 
-# Install pgAdmin4
-echo "Installing pgAdmin4..."
-curl https://www.pgadmin.org/static/packages_pgadmin_org.pub | sudo gpg --dearmor -o /usr/share/keyrings/pgadmin-archive-keyring.gpg
-echo "deb [signed-by=/usr/share/keyrings/pgadmin-archive-keyring.gpg] https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt/ $(lsb_release -cs) pgadmin4 main" | sudo tee /etc/apt/sources.list.d/pgadmin4.list
-sudo apt-get update
-sudo apt-get install -y pgadmin4
-
-# Optionally, run the web version setup for pgAdmin
-echo "Setting up pgAdmin4 web..."
-sudo /usr/pgadmin4/bin/setup-web.sh
-
-# Enable and start PostgreSQL service
-echo "Enabling and starting PostgreSQL service..."
-sudo systemctl enable postgresql
-sudo systemctl start postgresql
-
-# Create a new PostgreSQL user
-read -p "Enter the new PostgreSQL username: " pg_username
-read -s -p "Enter the password for the new PostgreSQL user: " pg_password
-echo
-
-echo "Creating PostgreSQL user $pg_username..."
-sudo -u postgres psql -c "CREATE USER $pg_username WITH PASSWORD '$pg_password';"
-
-# Optionally, create a new database owned by the new user
-read -p "Would you like to create a new database for this user? (y/n): " create_db
-
-if [[ $create_db == "y" || $create_db == "Y" ]]; then
-    read -p "Enter the new database name: " db_name
-    sudo -u postgres psql -c "CREATE DATABASE $db_name OWNER $pg_username;"
-    echo "Database $db_name created and owned by $pg_username."
+    if url_exists "$REPO_URL/deb/dists/$CODENAME/Release"; then
+        log "Adding the official Redis repository..."
+        curl -fsSL "$REPO_URL/keys/deb" | as_root gpg --dearmor --yes -o "$KEYRING"
+        as_root chmod 644 "$KEYRING"
+        echo "deb [signed-by=$KEYRING] $REPO_URL/deb $CODENAME main" |
+            as_root tee /etc/apt/sources.list.d/redis.list >/dev/null
+        pkg_refresh
+    else
+        warn "Redis has no packages for '$CODENAME'; using the distribution's package."
+    fi
+elif is_fedora; then # Fedora replaced Redis with Valkey
+    PACKAGE="valkey"
+    SERVICE="valkey"
+    CLI="valkey-cli"
+elif url_exists "$REPO_URL/rpm/rockylinux$OS_MAJOR/repodata/repomd.xml"; then
+    log "Adding the official Redis repository..."
+    if rpm -q gpg-pubkey-bf53aa0c >/dev/null 2>&1; then
+        as_root rpm -e gpg-pubkey-bf53aa0c # the compromised key
+    fi
+    as_root tee /etc/yum.repos.d/redis.repo >/dev/null <<EOF
+[Redis]
+name=Redis
+baseurl=$REPO_URL/rpm/rockylinux$OS_MAJOR
+enabled=1
+gpgcheck=1
+gpgkey=$REPO_URL/keys/rpm
+EOF
 fi
 
-echo "PostgreSQL and pgAdmin installation and user setup completed."
+log "Installing $PACKAGE..."
+pkg_install "$PACKAGE"
+
+log "Starting $SERVICE..."
+as_root systemctl enable --now "$SERVICE"
+
+for _ in {1..10}; do
+    if [[ "$("$CLI" ping 2>/dev/null)" == "PONG" ]]; then
+        "$CLI" --version
+        log "$SERVICE is running and only accepts local connections by default."
+        echo "Set 'requirepass' in its configuration before exposing it to a network."
+        exit 0
+    fi
+    sleep 1
+done
+die "No answer from the server. Check: sudo systemctl status $SERVICE"

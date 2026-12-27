@@ -1,0 +1,4 @@
+# Private keys written by setup/generate_pem.sh
+keys/
+
+__pycache__/

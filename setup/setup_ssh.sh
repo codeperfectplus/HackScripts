@@ -1,83 +1,70 @@
 #!/bin/bash
 
-# setup open ssh server on ubuntu
+# Script to setup OpenSSH server and firewall
 # status: tested
 # published by: Deepak Raj
 # published on: 2024-08-28
 
-# Check if the script is run as root
-if [ "$EUID" -ne 0 ]; then
-  echo "Please run as root"
-  exit 1
+set -euo pipefail
+
+# shellcheck source=../lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+
+require_root
+require_supported_distro
+
+log "Installing OpenSSH Server and a firewall..."
+pkg_refresh
+if is_apt; then
+    pkg_install openssh-server ufw
+else
+    pkg_install openssh-server firewalld
 fi
 
-# Install OpenSSH Server
-echo "Installing OpenSSH Server..."
-apt-get update
-apt-get install -y openssh-server
+# Newer Ubuntu releases start sshd on demand through ssh.socket
+if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+    systemctl start ssh.socket
+else
+    systemctl enable --now "$(service_name ssh)"
+fi
 
-# Enable and start the SSH service
-echo "Enabling and starting the SSH service..."
-systemctl enable ssh
-systemctl start ssh
+# Open the ports sshd really uses: enabling the firewall with only port 22 open
+# would lock you out of a server that listens elsewhere.
+mapfile -t PORTS < <(sshd_ports)
+for port in "${PORTS[@]}"; do
+    log "Allowing SSH traffic on port $port..."
+    allow_port "$port"
+done
 
-# Install UFW (Uncomplicated Firewall)
-echo "Installing UFW (Uncomplicated Firewall)..."
-apt-get install -y ufw
+log "Enabling the firewall..."
+if is_apt; then
+    ufw --force enable
+else
+    systemctl enable --now firewalld
+fi
 
-# Allow SSH through the firewall
-echo "Allowing SSH traffic on port 22..."
-ufw allow 22/tcp
-
-# Enable the firewall
-echo "Enabling the firewall..."
-ufw enable
-
-# Get the server's IP address
+USERNAME=$(target_user)
 IP_ADDRESS=$(hostname -I | awk '{print $1}')
-if [ -z "$IP_ADDRESS" ]; then
-  echo "Could not retrieve IP address. Please check your network settings."
-  exit 1
+[ -n "$IP_ADDRESS" ] || die "SSH is set up, but no IP address was found. Check your network settings."
+
+SSH_COMMAND="ssh"
+if [ "${PORTS[0]}" != "22" ]; then
+    SSH_COMMAND="ssh -p ${PORTS[0]}"
 fi
 
-# function to get the user name
-get_user_name() {
-    if [ "$(whoami)" = "root" ]; then
-        LOGNAME_USER=$(logname 2>/dev/null) # Redirect any error output to /dev/null
-        if [ $? -ne 0 ]; then               # Check if the exit status of the last command is not 0
-            USER_NAME=$(cat /etc/passwd | grep '/home' | cut -d: -f1 | tail -n 1)
-        else
-            USER_NAME=$LOGNAME_USER
-        fi
-    else
-        USER_NAME=$(whoami)
-    fi
-    echo "$USER_NAME"
-}
-
-# Get the current username
-USERNAME=$(get_user_name)
-
-# Display the login information
 echo "====================================="
 echo "OpenSSH Server has been installed and configured."
-echo "You can access this server using the following information:"
-echo ""
+echo
 echo "IP Address: $IP_ADDRESS"
 echo "Username:   $USERNAME"
-echo ""
+echo
 echo "To log in from another machine, use the following command:"
-echo "ssh $USERNAME@$IP_ADDRESS"
+echo "$SSH_COMMAND $USERNAME@$IP_ADDRESS"
 echo "====================================="
 
-# do ssh to test the connection
-echo "Do you want to test the SSH connection now? (y/n)"
-read -r response
-if [[ ! "$response" =~ ^([yY][eE][sS]|[yY])$ ]]; then
-  echo "SSH connection test skipped."
-  exit 0
+if ! confirm "Do you want to test the SSH connection now?"; then
+    echo "SSH connection test skipped."
+    exit 0
 fi
-
-echo "Testing SSH connection..."
-ssh $USERNAME@$IP_ADDRESS "echo 'SSH connection successful'"
-echo "SSH connection test successful."
+run_as "$USERNAME" ssh -p "${PORTS[0]}" "$USERNAME@$IP_ADDRESS" true || die "SSH connection test failed."
+log "SSH connection test successful."

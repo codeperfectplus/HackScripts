@@ -1,0 +1,3 @@
+# Follow lib/common.sh from the scripts that load it
+external-sources=true
+source-path=SCRIPTDIR

@@ -1,113 +1,59 @@
 #!/bin/bash
 
-# This script sets up NTP or systemd-timesyncd on Ubuntu
+# Script to set up time synchronization with chrony or systemd-timesyncd
 # status: tested
 # published by: Deepak Raj
 # published on: 2024-08-28
 
-# Function to install and configure NTP
-install_ntp() {
-    echo "Installing and configuring NTP..."
+set -euo pipefail
 
-    # Update package list
-    sudo apt-get update
-    
-    # Install NTP
-    sudo apt-get install -y ntp
-    
-    # Backup existing configuration if present
-    if [ -f /etc/ntp.conf ]; then
-        sudo cp /etc/ntp.conf /etc/ntp.conf.backup
-    fi
-    
-    # Configure NTP servers
-    sudo tee /etc/ntp.conf > /dev/null <<EOL
-# Use public servers from the pool
-server 0.ubuntubook.org iburst
-server 1.ubuntubook.org iburst
-server 2.ubuntubook.org iburst
-server 3.ubuntubook.org iburst
+# shellcheck source=../lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 
-# Use Ubuntu's NTP server
-server ntp.ubuntu.com iburst
-
-# Enable NTP
-driftfile /var/lib/ntp/ntp.drift
-EOL
-    
-    # Restart NTP service
-    sudo systemctl restart ntp
-    
-    # Enable NTP to start on boot
-    sudo systemctl enable ntp
-    
-    echo "NTP installation and configuration complete."
-}
-
-# Function to install and configure systemd-timesyncd
-install_timesyncd() {
-    echo "Installing and configuring systemd-timesyncd..."
-
-    # Update package list
-    sudo apt-get update
-    
-    # Install systemd-timesyncd
-    sudo apt-get install -y systemd-timesyncd
-    
-    # Backup existing configuration if present
-    if [ -f /etc/systemd/timesyncd.conf ]; then
-        sudo cp /etc/systemd/timesyncd.conf /etc/systemd/timesyncd.conf.backup
-    fi
-    
-    # Configure NTP servers
-    sudo tee /etc/systemd/timesyncd.conf > /dev/null <<EOL
-[Time]
-NTP=0.ubuntubook.org 1.ubuntubook.org 2.ubuntubook.org 3.ubuntubook.org
-FallbackNTP=ntp.ubuntu.com
-EOL
-    
-    # Restart systemd-timesyncd service
-    sudo systemctl restart systemd-timesyncd
-    
-    # Enable systemd-timesyncd to start on boot
-    sudo systemctl enable systemd-timesyncd
-    
-    echo "systemd-timesyncd installation and configuration complete."
-}
-
-# Function to check if the script is run as root
-check_root() {
-    if [ "$(id -u)" -ne "0" ]; then
-        echo "This script must be run as root. Use sudo."
-        exit 1
-    fi
-}
-
-# Function to show usage
 usage() {
-    echo "Usage: $0 [ntp|timesyncd]"
-    echo "  ntp       - Install and configure NTP"
-    echo "  timesyncd - Install and configure systemd-timesyncd"
+    echo "Usage: $0 [chrony|timesyncd]"
+    echo "  chrony    - Install chrony, a full NTP client/server ('ntp' also works)"
+    echo "  timesyncd - Use systemd-timesyncd, a lightweight client (Debian/Ubuntu only)"
     exit 1
 }
 
-# Check if script is run as root
-check_root
+# chrony replaces the old ntp package, which current distributions dropped. Its
+# packaged configuration already uses the distribution's NTP servers.
+install_chrony() {
+    local service
+    service=$(service_name chrony)
+    pkg_refresh
+    pkg_install chrony
+    systemctl enable "$service"
+    systemctl restart "$service"
+    log "chrony is installed. Check it with: chronyc tracking"
+}
 
-# Check if correct number of arguments is provided
-if [ "$#" -ne 1 ]; then
-    usage
-fi
+install_timesyncd() {
+    is_apt || die "systemd-timesyncd is not packaged for $OS_NAME. Use: $0 chrony"
+    pkg_refresh
+    pkg_install systemd-timesyncd
 
-# Install and configure based on the argument
+    # The empty NTP= clears servers set in timesyncd.conf, including the
+    # invalid ones that earlier versions of this script wrote there.
+    mkdir -p /etc/systemd/timesyncd.conf.d
+    cat > /etc/systemd/timesyncd.conf.d/hackscripts.conf <<EOF
+[Time]
+NTP=
+NTP=0.$APT_FAMILY.pool.ntp.org 1.$APT_FAMILY.pool.ntp.org 2.$APT_FAMILY.pool.ntp.org 3.$APT_FAMILY.pool.ntp.org
+EOF
+    systemctl enable systemd-timesyncd
+    systemctl restart systemd-timesyncd
+    log "systemd-timesyncd is configured. Check it with: timedatectl timesync-status"
+}
+
+[ "$#" -eq 1 ] || usage
 case "$1" in
-    ntp)
-        install_ntp
-        ;;
-    timesyncd)
-        install_timesyncd
-        ;;
-    *)
-        usage
-        ;;
+    chrony | ntp) action=install_chrony ;;
+    timesyncd) action=install_timesyncd ;;
+    *) usage ;;
 esac
+
+require_root
+require_supported_distro
+"$action"

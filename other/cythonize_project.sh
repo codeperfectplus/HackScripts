@@ -1,135 +1,129 @@
 #!/bin/bash
 
-# Script for cythonizing a project 
+# Script for cythonizing a project
 # status: tested
 # published by: Deepak Raj
 # published on: 2026-01-16
+#
+# Run it from the project root. Python files are compiled to shared objects in
+# ./build and every other file is copied next to them.
+# List files to copy uncompiled (one relative path per line, for example your
+# main.py) in .exclude_files.
+#
+# Usage: bash cythonize_project.sh [--clean]
+#   --clean  Delete ./build first, so files you removed do not linger there
+# Set PYTHON=/path/to/python to build for another interpreter.
 
 set -euo pipefail
-trap 'error "❌ Error occurred. Exiting..."; exit 1' ERR
 
-# Constants
-readonly ROOT_DIRECTORY=$(pwd)
-readonly COMPILED_CODE_SOURCE_DIRECTORY="$ROOT_DIRECTORY/build"
+readonly BUILD_DIR="$PWD/build"
+readonly PYTHON="${PYTHON:-python3}"
 
-# Directories to exclude (will be pruned recursively)
-readonly EXCLUDED_PATTERNS=(*/.git* */__pycache__* */venv* ./build*)
+# ---------- Logging Utilities ----------
+log() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
+error() { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; }
 
-# Optional: Read excluded files from .exclude_files if it exists
+case "${1:-}" in
+    "") ;;
+    --clean)
+        log "Removing $BUILD_DIR..."
+        rm -rf "$BUILD_DIR"
+        ;;
+    *)
+        echo "Usage: $0 [--clean]" >&2
+        exit 1
+        ;;
+esac
+
+# ---------- Requirements ----------
+if ! command -v gcc >/dev/null; then
+    error "gcc is not installed. Install it with your package manager (build-essential on Debian/Ubuntu)"
+    exit 1
+fi
+if ! "$PYTHON" -c "import Cython" 2>/dev/null; then
+    error "Cython is not installed for $PYTHON. Try: $PYTHON -m pip install cython"
+    exit 1
+fi
+INCLUDE_DIR=$("$PYTHON" -c "import sysconfig; print(sysconfig.get_path('include'))")
+if [[ ! -f "$INCLUDE_DIR/Python.h" ]]; then
+    error "Python.h was not found in $INCLUDE_DIR. Install python3-dev (Debian/Ubuntu) or python3-devel (Fedora/RHEL)"
+    exit 1
+fi
+readonly INCLUDE_DIR
+
+# ---------- File Selection ----------
 EXCLUDE_FILES=()
-if [[ -f .exclude_files && -s .exclude_files ]]; then
-    # Only read if file exists and is not empty
+if [[ -f .exclude_files ]]; then
     mapfile -t EXCLUDE_FILES < .exclude_files
 fi
 
-# ---------- Logging Utilities ----------
-log() {
-    local BLUE="\033[1;34m"
-    local RESET="\033[0m"
-    echo -e "${BLUE}[INFO]${RESET} $*"
-}
-
-error() {
-    local RED="\033[1;31m"
-    local RESET="\033[0m"
-    echo -e "${RED}[ERROR]${RESET} $*" >&2
-}
-
-# ---------- Helpers ----------
 is_excluded() {
-    local rel_path="$1"
-    # Handle empty array case safely
-    if [[ ${#EXCLUDE_FILES[@]} -eq 0 ]]; then
-        return 1
-    fi
+    local excluded
     for excluded in "${EXCLUDE_FILES[@]}"; do
-        [[ "$rel_path" == "$excluded" ]] && return 0
+        [[ "$1" == "$excluded" ]] && return 0
     done
     return 1
 }
 
-prune_expr=()
-for pattern in "${EXCLUDED_PATTERNS[@]}"; do
-    prune_expr+=(-path "$pattern" -o)
-done
-
-# ---------- Directory Preparation ----------
-prepare_output_dirs() {
-    log "Preparing output directories..."
-    mkdir -p "$COMPILED_CODE_SOURCE_DIRECTORY"
-    find . \( "${prune_expr[@]}" -false \) -prune -o -type d -print | while read -r dir; do
-        mkdir -p "$COMPILED_CODE_SOURCE_DIRECTORY/${dir#./}"
-    done
+# find_files <find tests...>: skips the build output, git data, caches and
+# virtual environments, whatever those are called
+find_files() {
+    find . \( -path ./build -o -name .git -o -name __pycache__ \
+        -o -type d \( -name 'venv*' -o -name '.venv*' -o -exec test -e '{}/pyvenv.cfg' \; \) \) \
+        -prune -o -type f "$@" -print0
 }
 
+# Intermediate C files go to a temporary directory, never into the source tree
+C_DIR=$(mktemp -d)
+trap 'rm -rf "$C_DIR"' EXIT
+
 # ---------- Python Compilation ----------
+FAILED=()
 compile_python_files() {
+    local py_file rel_path target c_file
     log "Converting Python files to shared objects..."
-    find . \( "${prune_expr[@]}" -false \) -prune -o -name '*.py' -type f -print | while read -r py_file; do
+    while IFS= read -r -d '' py_file; do
         rel_path="${py_file#./}"
+        target="$BUILD_DIR/$rel_path"
+        mkdir -p "$(dirname "$target")"
+
         if is_excluded "$rel_path"; then
             log "Excluded: $rel_path"
-            cp "$py_file" "$COMPILED_CODE_SOURCE_DIRECTORY/$rel_path"
+            cp -p "$py_file" "$target"
             continue
         fi
 
-        c_file="${py_file%.py}.c"
         log "Compiling: $rel_path"
-        
-        # Generate C code with Cython
-        if ! cython "$py_file" -3 -o "$c_file"; then
-            error "Failed to cythonize $rel_path"
-            continue
+        c_file="$C_DIR/module.c"
+        if ! "$PYTHON" -m cython -3 "$py_file" -o "$c_file" ||
+            ! gcc -shared -fPIC -O2 -I"$INCLUDE_DIR" -o "${target%.py}.so" "$c_file"; then
+            error "Failed to compile $rel_path"
+            FAILED+=("$rel_path")
         fi
-
-        output_dir="$(dirname "$COMPILED_CODE_SOURCE_DIRECTORY/$rel_path")"
-        base_name="$(basename "$py_file" .py)"
-        
-        # Get Python includes and library paths
-        PYTHON_INCLUDES=$(python3-config --includes)
-        PYTHON_LIBS=$(python3-config --ldflags)
-        
-        # Compile with C99 standard and proper flags
-        if ! gcc -shared -fPIC -std=c99 \
-            $PYTHON_INCLUDES \
-            $PYTHON_LIBS \
-            -o "$output_dir/$base_name.so" \
-            "$c_file"; then
-            error "Failed to compile $rel_path to shared object"
-            rm -f "$c_file"
-            continue
-        fi
-
-        rm "$c_file"
-    done
+    done < <(find_files -name '*.py')
 }
 
 # ---------- Copy Static Assets ----------
 copy_other_files() {
+    local file target
     log "Copying non-Python files..."
-    find . \( "${prune_expr[@]}" -false \) -prune -o -type f ! -name '*.py' ! -name '*.c' -print | while read -r file; do
-        rel_path="${file#./}"
-        target_path="$COMPILED_CODE_SOURCE_DIRECTORY/$rel_path"
-        mkdir -p "$(dirname "$target_path")"
-        cp "$file" "$target_path"
-    done
+    while IFS= read -r -d '' file; do
+        target="$BUILD_DIR/${file#./}"
+        mkdir -p "$(dirname "$target")"
+        cp -p "$file" "$target"
+    done < <(find_files ! -name '*.py' ! -name '*.c')
 }
-
-# ---------- Cleanup (Optional) ----------
-cleanup() {
-    log "Cleaning up temporary files..."
-    rm -rf build
-}
-
-# ---------- Timer ----------
-start_timer() { date +%s.%N; }
-elapsed_time() { echo "$(echo "$(date +%s.%N) - $1" | bc)"; }
 
 # ---------- Execution ----------
 log "🚀 Build started from current directory..."
-start=$(start_timer)
-prepare_output_dirs
+mkdir -p "$BUILD_DIR"
 compile_python_files
 copy_other_files
-log "✅ Build completed in $(elapsed_time "$start") seconds"
-log "🎉 Compiled project is in: $COMPILED_CODE_SOURCE_DIRECTORY"
+
+if [[ ${#FAILED[@]} -gt 0 ]]; then
+    error "❌ ${#FAILED[@]} file(s) could not be compiled and are missing from the build:"
+    printf '  %s\n' "${FAILED[@]}" >&2
+    exit 1
+fi
+log "✅ Build completed in $SECONDS seconds"
+log "🎉 Compiled project is in: $BUILD_DIR"

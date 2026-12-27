@@ -1,5 +1,7 @@
-# This script is a System Doctor Pro - Storage Intelligence Analysis Tool
-# status: tested
+#!/usr/bin/env python3
+
+# System Doctor Pro - Storage Intelligence Analysis Tool
+# status: not tested
 # published by: Deepak Raj
 # published on: 2026-01-16
 
@@ -8,26 +10,26 @@ System Doctor Pro - Storage Intelligence Analysis Tool
 
 A comprehensive disk analysis tool that collects system storage metrics
 and uses AI to provide intelligent insights and cleanup recommendations.
+
+Requires Python 3.10+ and: pip install groq md2htmlify
+Usage: python3 system_doctor.py [--yes] [--collect-only]
 """
 
-
+import argparse
 import os
-import re
 import subprocess
 import sys
 import threading
 import time
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Optional
-
-from groq import Groq
-from md2htmlify import MarkdownConverter
 
 
 # Configuration
 GROQ_API_KEY_URL = "https://console.groq.com/keys"
 AI_MODEL = "openai/gpt-oss-120b"
-TEMP_REPORT_PATH = "/tmp/disk_doctor_raw.txt"
+COMMAND_TIMEOUT_SECONDS = 300
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
 # System Commands
@@ -39,9 +41,7 @@ COMMANDS = {
     "home_usage": "sudo du -xh --max-depth=1 /home | sort -hr | head -n 15",
     "large_files": (
         "sudo find / -xdev -type f -size +1G -printf '%s %p\\n' | "
-        "sort -nr | head -n 15 | "
-        "awk '{ cmd=\"numfmt --to=iec --suffix=B \"$1; "
-        "cmd | getline h; close(cmd); print h, $2 }'"
+        "sort -nr | head -n 15 | numfmt --field=1 --to=iec --suffix=B"
     ),
     "docker": "docker system df 2>/dev/null",
     "cache": "sudo du -sh /var/cache/apt /var/lib/snapd /var/log",
@@ -153,6 +153,8 @@ def convert_md_to_html(
     output_path = Path(output_path) if output_path else input_path.with_suffix(".html")
 
     markdown_content = input_path.read_text(encoding=encoding)
+    from md2htmlify import MarkdownConverter
+
     converter = MarkdownConverter()
     html_output = converter.convert_markdown_to_html(markdown_content, use_cdn=use_cdn)
     output_path.write_text(html_output, encoding=encoding)
@@ -168,15 +170,24 @@ def run_command(cmd: str) -> str:
         cmd: Shell command to execute
 
     Returns:
-        Command output as a string, or empty string on error
+        Command output as a string, or "(no output)" if there is none
     """
     try:
-        result = subprocess.check_output(
-            cmd, shell=True, text=True, stderr=subprocess.DEVNULL
+        # Tools such as du exit with an error when they cannot read a single
+        # file, so keep whatever they printed instead of checking the exit code
+        result = subprocess.run(
+            cmd,
+            shell=True,
+            text=True,
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=COMMAND_TIMEOUT_SECONDS,
         )
-        return result.strip()
-    except subprocess.CalledProcessError:
-        return ""
+        return result.stdout.strip() or "(no output)"
+    except subprocess.TimeoutExpired:
+        return f"N/A (no result after {COMMAND_TIMEOUT_SECONDS} seconds)"
 
 
 def create_section(title: str) -> str:
@@ -325,6 +336,8 @@ def analyze_with_ai(data: str) -> str:
     Returns:
         AI-generated analysis and recommendations in markdown format
     """
+    from groq import Groq
+
     client = Groq()
 
     completion = client.chat.completions.create(
@@ -334,13 +347,14 @@ def analyze_with_ai(data: str) -> str:
             {"role": "user", "content": data},
         ],
         temperature=0.3,
-        max_completion_tokens=4096,
+        max_completion_tokens=16384,
         stream=True,
     )
 
     ai_response = ""
     for chunk in completion:
-        ai_response += chunk.choices[0].delta.content or ""
+        if chunk.choices:
+            ai_response += chunk.choices[0].delta.content or ""
 
     return ai_response
 
@@ -360,6 +374,31 @@ def check_api_key() -> None:
         print("   export GROQ_API_KEY='your-api-key-here'")
         print("═" * 60 + "\n")
         sys.exit(1)
+
+
+def check_dependencies() -> None:
+    """Exit with install instructions if a required package is missing."""
+    missing = [name for name in ("groq", "md2htmlify") if find_spec(name) is None]
+    if missing:
+        sys.exit(f"❌ Missing packages. Install them with: pip install {' '.join(missing)}")
+
+
+def write_private(path: Path, content: str) -> None:
+    """Write a report that only the current user can read."""
+    path.touch(mode=0o600, exist_ok=True)
+    path.chmod(0o600)
+    path.write_text(content, encoding="utf-8")
+
+
+def confirm_upload(raw_path: Path) -> bool:
+    """Ask before the collected data leaves this machine."""
+    print(f"\nThe collected data is in {raw_path}")
+    print("It includes host and user names, open ports, recent logins, running")
+    print("processes, cron jobs and log lines, and will be sent to Groq for analysis.")
+    try:
+        return input("Send it? (y/N): ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def print_header() -> None:
@@ -386,30 +425,47 @@ def print_results(markdown_path: Path, html_path: Path) -> None:
 
 def main() -> None:
     """Main application entry point."""
-    check_api_key()
+    parser = argparse.ArgumentParser(description="Collect storage metrics and analyze them with AI.")
+    parser.add_argument("--yes", action="store_true", help="send the data to Groq without asking")
+    parser.add_argument("--collect-only", action="store_true", help="save the raw data and stop; nothing is sent")
+    args = parser.parse_args()
+
+    if not args.collect_only:
+        check_dependencies()
+        check_api_key()
     print_header()
 
-    # Collect disk data (without charts)
+    # Ask for the sudo password now; the spinner would hide the prompt later
+    if subprocess.run("sudo -v", shell=True, check=False).returncode != 0:
+        print("⚠️  No sudo access: some sections will be incomplete.")
+
+    home_dir = Path.home()
+    raw_path = home_dir / "disk_doctor_raw.md"
+
     spinner = Spinner("Collecting disk usage data")
     spinner.start()
-    report_data = collect_disk_data()
-
-    with open(TEMP_REPORT_PATH, "w", encoding="utf-8") as f:
-        f.write(report_data)
+    raw_data = collect_disk_data()
+    write_private(raw_path, raw_data)
     spinner.stop("Data collection complete")
+
+    if args.collect_only:
+        print(f"📝 Raw data: {raw_path}")
+        return
+    if not args.yes and not confirm_upload(raw_path):
+        print("Nothing was sent.")
+        return
 
     # AI analysis
     spinner = Spinner("🧠 AI analyzing storage patterns")
     spinner.start()
-
-    with open(TEMP_REPORT_PATH, "r", encoding="utf-8") as f:
-        raw_data = f.read()
-
-    ai_analysis = analyze_with_ai(raw_data)
+    try:
+        ai_analysis = analyze_with_ai(raw_data)
+    except Exception as err:
+        spinner.stop("AI analysis failed")
+        sys.exit(f"❌ {err}")
     spinner.stop("AI analysis complete")
 
     # Save results
-    home_dir = Path.home()
     markdown_path = home_dir / "disk_doctor_report.md"
     
     disclaimer = """
@@ -421,15 +477,15 @@ def main() -> None:
 
 """
 
-    with open(markdown_path, "w", encoding="utf-8") as f:
-        f.write(ai_analysis)
-        if "Disclaimer" not in ai_analysis:
-            f.write(disclaimer)
+    if "Disclaimer" not in ai_analysis:
+        ai_analysis += disclaimer
+    write_private(markdown_path, ai_analysis)
 
     # Generate HTML
     spinner = Spinner("📄 Generating HTML report")
     spinner.start()
     html_path = convert_md_to_html(markdown_path, use_cdn=False)
+    html_path.chmod(0o600)
     spinner.stop("Report generation complete")
 
     print_results(markdown_path, html_path)

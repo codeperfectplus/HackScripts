@@ -1,70 +1,78 @@
 #!/bin/bash
 
-# Script to install and configure fail2ban on Ubuntu
+# Script to install and configure fail2ban
 # status: tested
 # published by: Deepak Raj
 # published on: 2024-08-28
 
-# Check if the script is run as root
-if [ "$EUID" -ne 0 ]; then
-  echo "This script must be run as root. Please use sudo."
-  exit 1
+set -euo pipefail
+
+# shellcheck source=../lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
+
+require_root
+require_supported_distro
+JAIL_FILE="/etc/fail2ban/jail.local"
+
+log "Installing fail2ban..."
+pkg_refresh
+enable_epel
+# python3-systemd lets fail2ban read the journal; many systems no longer write
+# failed logins to a log file
+pkg_install fail2ban python3-systemd
+
+if [ -f "$JAIL_FILE" ]; then
+    backup="$JAIL_FILE.backup.$(date +%Y%m%d%H%M%S)"
+    cp -p "$JAIL_FILE" "$backup"
+    log "Existing configuration saved to $backup"
 fi
 
-# Update package lists
-echo "Updating package lists..."
-apt-get update -y
-
-# Install fail2ban
-echo "Installing fail2ban..."
-apt-get install -y fail2ban
-
-# Configure fail2ban (basic setup)
-echo "Configuring fail2ban..."
-
-# Create a local configuration file to override default settings
-# This prevents changes from being overwritten during package updates
-cat <<EOF > /etc/fail2ban/jail.local
+# jail.local overrides the defaults and survives package updates
+cat > "$JAIL_FILE" <<EOF
 [DEFAULT]
-# Ban hosts for 10 minutes
+# Ban a host for 10 minutes after 5 failures within 10 minutes
 bantime = 10m
-
-# Find hosts that fail 5 times
+findtime = 10m
 maxretry = 5
 
-# Ignore IP addresses (e.g., for local network)
-ignoreip = 127.0.0.1/8
+# Never ban this machine
+ignoreip = 127.0.0.1/8 ::1
 
-# Enable common jail configurations
 [sshd]
 enabled = true
-port = ssh
-logpath = %(sshd_log)s
-
-[apache-auth]
-enabled = true
-port = http,https
-logpath = %(apache_error_log)s
-
-[nginx-http-auth]
-enabled = true
-port = http,https
-logpath = %(nginx_error_log)s
-
+port = $(sshd_ports | paste -sd,)
+backend = systemd
 EOF
 
-# Restart fail2ban to apply the new configuration
-echo "Restarting fail2ban..."
+# add_web_jail <jail> <log file>: fail2ban refuses to start when an enabled jail
+# has no log file, so skip web servers that are not installed.
+add_web_jail() {
+    [ -f "$2" ] || return 0
+    cat >> "$JAIL_FILE" <<EOF
+
+[$1]
+enabled = true
+backend = auto
+port = http,https
+logpath = $2
+EOF
+}
+add_web_jail apache-auth /var/log/apache2/error.log
+add_web_jail apache-auth /var/log/httpd/error_log
+add_web_jail nginx-http-auth /var/log/nginx/error.log
+
+log "Checking the configuration and starting fail2ban..."
+fail2ban-client -t
+systemctl enable fail2ban
 systemctl restart fail2ban
 
-# Enable fail2ban to start on boot
-echo "Enabling fail2ban to start on boot..."
-systemctl enable fail2ban
-
-# Display status of fail2ban
-echo "Checking the status of fail2ban..."
-systemctl status fail2ban
-
-# Display final message
-echo "Fail2ban installation and configuration completed!"
-echo "Fail2ban is now installed and running. It will help protect your server from brute-force attacks."
+# The server needs a moment before it accepts commands
+for _ in {1..10}; do
+    if fail2ban-client ping >/dev/null 2>&1; then
+        fail2ban-client status
+        log "Fail2ban is installed and running."
+        exit 0
+    fi
+    sleep 1
+done
+die "Fail2ban did not start. Check: journalctl -u fail2ban"

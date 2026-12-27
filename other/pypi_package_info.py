@@ -1,38 +1,63 @@
-import requests
+#!/usr/bin/env python3
+
+# Script to show the latest version and release date of PyPI packages
+# status: tested
+# published by: Deepak Raj
+# published on: 2025-06-01
+
+"""Usage: python3 pypi_package_info.py [package ...]   (asks for a name if none is given)"""
+
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
+TIMEOUT_SECONDS = 10
+
+
 def get_pypi_package_info(package_name):
-    url = f"https://pypi.org/pypi/{package_name}/json"
-    
+    """Return name, latest version and release date, or {"error": message}."""
+    url = f"https://pypi.org/pypi/{urllib.parse.quote(package_name, safe='')}/json"
+
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
-        
-        # Get latest version
-        latest_version = data["info"]["version"]
-        
-        # Get the latest release date
-        releases = data.get("releases", {})
-        if latest_version in releases and releases[latest_version]:
-            upload_time = releases[latest_version][0]["upload_time_iso_8601"]
-            last_updated = datetime.fromisoformat(upload_time.rstrip('Z')).strftime('%Y-%m-%d %H:%M:%S')
+        with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return {"error": f"Package '{package_name}' was not found on PyPI"}
+        return {"error": f"HTTP error occurred: {err}"}
+    except (OSError, ValueError) as err:
+        return {"error": f"Could not reach PyPI: {err}"}
+
+    # "urls" lists the files of the latest version
+    last_updated = "N/A"
+    if data["urls"]:
+        upload_time = data["urls"][0]["upload_time_iso_8601"]
+        last_updated = datetime.fromisoformat(upload_time.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M:%S")
+
+    return {
+        "name": data["info"]["name"],
+        "latest_version": data["info"]["version"],
+        "last_updated": last_updated,
+    }
+
+
+def main():
+    packages = sys.argv[1:] or [input("Enter PyPI package name: ").strip()]
+    failed = False
+    for package in packages:
+        if not package:
+            sys.exit("The package name cannot be empty.")
+        info = get_pypi_package_info(package)
+        if "error" in info:
+            print(info["error"], file=sys.stderr)
+            failed = True
         else:
-            last_updated = "N/A"
-        
-        return {
-            "name": package_name,
-            "latest_version": latest_version,
-            "last_updated": last_updated
-        }
+            print(f"{info['name']} {info['latest_version']} (released {info['last_updated']} UTC)")
+    sys.exit(1 if failed else 0)
 
-    except requests.exceptions.HTTPError as http_err:
-        return {"error": f"HTTP error occurred: {http_err}"}
-    except Exception as err:
-        return {"error": f"Other error occurred: {err}"}
 
-# Example usage
 if __name__ == "__main__":
-    pkg = input("Enter PyPI package name: ").strip()
-    info = get_pypi_package_info(pkg)
-    print(info)
+    main()

@@ -1,33 +1,54 @@
-# this script will generate pem files for the openssh-server
-# it will saved keys in keys folder and also add in authorized_keys
-# I am using it to access my home server using keys instead of passwords 
-
 #!/bin/bash
+
+# Script to generate PEM keys for an OpenSSH server and authorize them
+# status: tested
+# published by: Deepak Raj
+# published on: 2025-08-27
+#
+# Keys are saved in ./keys and added to ~/.ssh/authorized_keys, so you can log
+# in to this machine with a key instead of a password.
+# Usage: bash generate_pem.sh [number_of_keys]
+
+set -euo pipefail
+
 OUTPUT_DIR="keys"
-COUNT=${1:-1}    # Number of PEM files (default = 1)
-BITS=4096        # RSA key size
+COUNT="${1:-1}"
+BITS=4096
 AUTH_KEYS="$HOME/.ssh/authorized_keys"
 
-mkdir -p "$OUTPUT_DIR"
-mkdir -p "$HOME/.ssh"
+if ! [[ "$COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Usage: $0 [number_of_keys]" >&2
+    exit 1
+fi
+
+mkdir -p "$OUTPUT_DIR" "$HOME/.ssh"
+chmod 700 "$OUTPUT_DIR" "$HOME/.ssh"
 touch "$AUTH_KEYS"
 chmod 600 "$AUTH_KEYS"
 
-for i in $(seq 1 $COUNT); do
+# Make sure the last line ends in a newline, or the next key would be glued to it
+if [[ -s "$AUTH_KEYS" && -n "$(tail -c 1 "$AUTH_KEYS")" ]]; then
+    echo >> "$AUTH_KEYS"
+fi
+
+for ((i = 1; i <= COUNT; i++)); do
     KEY_FILE="$OUTPUT_DIR/key-$i.pem"
     PUB_FILE="$KEY_FILE.pub"
 
-    echo "[*] Generating $KEY_FILE ..."
+    if [[ -f "$KEY_FILE" ]]; then
+        echo "[*] $KEY_FILE already exists, keeping it"
+        [[ -f "$PUB_FILE" ]] || ssh-keygen -y -f "$KEY_FILE" > "$PUB_FILE"
+    else
+        echo "[*] Generating $KEY_FILE ..."
+        # RSA because ed25519 keys cannot be written in the classic PEM format
+        ssh-keygen -q -t rsa -b "$BITS" -m PEM -f "$KEY_FILE" -N ""
+    fi
 
-    # Generate private key in PEM format
-    ssh-keygen -t rsa -b $BITS -m PEM -f "$KEY_FILE" -N "" >/dev/null
-
-    # Append public key to authorized_keys if not already present
-    if ! grep -q -f "$PUB_FILE" "$AUTH_KEYS"; then
+    if grep -qxFf "$PUB_FILE" "$AUTH_KEYS"; then
+        echo "    → Public key already exists in $AUTH_KEYS"
+    else
         cat "$PUB_FILE" >> "$AUTH_KEYS"
         echo "    → Public key appended to $AUTH_KEYS"
-    else
-        echo "    → Public key already exists in $AUTH_KEYS"
     fi
 
     echo "    - Private key: $KEY_FILE"
@@ -35,7 +56,5 @@ for i in $(seq 1 $COUNT); do
     echo
 done
 
-chmod 700 "$HOME/.ssh"
-chmod 600 "$AUTH_KEYS"
-
-echo "[✔] $COUNT PEM key(s) generated in $OUTPUT_DIR/ and added to $AUTH_KEYS"
+echo "[✔] $COUNT PEM key(s) ready in $OUTPUT_DIR/ and added to $AUTH_KEYS"
+echo "    Move the private keys to the machines you log in from, and never commit them."
